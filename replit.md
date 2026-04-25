@@ -24,17 +24,13 @@ pnpm workspace monorepo using TypeScript. Each package manages its own dependenc
 - `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
 - `pnpm --filter @workspace/api-server run dev` — run API server locally
 
-## Telegram Shopify Scraper Bot
+## Telegram Shopify Website Scraper Bot
 
 Lives inside the `@workspace/api-server` artifact and starts automatically when `TELEGRAM_BOT_TOKEN` is set.
 
 - Bot module: `artifacts/api-server/src/lib/telegramBot.ts` (uses `grammy`, long polling)
-- Scraper: `artifacts/api-server/src/lib/shopifyScraper.ts` (uses Shopify's public `/products.json` endpoint)
-- HTTP endpoints (also wired through Express):
-  - `GET /api/shopify/scrape?domain=<store.myshopify.com>&limit=<n>`
-  - `GET /api/shopify/search?domain=<store.myshopify.com>&q=<query>`
-- Bot commands: `/start`, `/help`, `/scrape <store> [limit]`, `/search <store> <query>`, `/scr <count>` (discover up to 100000 Shopify sites via Common Crawl + DuckDuckGo HTML; results <=50 inline, larger as `.txt` attachment). Plain messages containing a `*.myshopify.com` URL trigger a scrape.
-- Discovery module: `artifacts/api-server/src/lib/shopifyDiscovery.ts`
+- Discovery module: `artifacts/api-server/src/lib/shopifyDiscovery.ts` (sources: Common Crawl public web index + DuckDuckGo HTML search)
+- Bot commands: `/start`, `/help`, `/scr <count>` — scrapes that many `.myshopify.com` websites (max 100000). Results <=50 are sent inline; larger results are sent as a `.txt` file attachment. Sending a plain number is treated as `/scr <number>`.
 - `grammy` is externalized in `build.mjs` because it does platform-specific dynamic requires.
 
 See the `pnpm-workspace` skill for workspace structure, TypeScript setup, and package details.
