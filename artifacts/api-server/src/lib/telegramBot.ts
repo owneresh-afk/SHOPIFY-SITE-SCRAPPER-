@@ -12,6 +12,19 @@ import {
   verifyBatch,
   type VerifiedStore,
 } from "./shopifyVerifier";
+import {
+  getActiveScanCount,
+  getAllUserIds,
+  getStats,
+  getUser,
+  getUserCount,
+  listActiveScans,
+  listUsers,
+  recordInteraction,
+  recordScrapeFinish,
+  recordScrapeStart,
+  updateScrapeProgress,
+} from "./botStats";
 
 const MAX_DISCOVER = 100000;
 const INLINE_LIMIT = 30;
@@ -25,10 +38,22 @@ interface ScanState {
   startedAt: number;
 }
 
-const activeScans = new Map<string, ScanState>();
+const activeScanStates = new Map<string, ScanState>();
 
 function scanKey(chatId: number | string): string {
   return String(chatId);
+}
+
+function getAdminId(): number | null {
+  const raw = process.env.TELEGRAM_ADMIN_ID;
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isAdmin(ctx: Context): boolean {
+  const adminId = getAdminId();
+  return adminId != null && ctx.from?.id === adminId;
 }
 
 function escapeMd(text: string): string {
@@ -72,6 +97,28 @@ function formatDuration(ms: number): string {
   const m = Math.floor(s / 60);
   const rem = Math.round(s - m * 60);
   return `${m}m ${rem}s`;
+}
+
+function formatRelative(ts: number): string {
+  const diff = Date.now() - ts;
+  const s = Math.round(diff / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  return `${d}d ago`;
+}
+
+function userLabel(
+  username: string | null,
+  firstName: string | null,
+  userId: number,
+): string {
+  if (username) return `@${username}`;
+  if (firstName) return `${firstName} (${userId})`;
+  return String(userId);
 }
 
 function homeKeyboard(): InlineKeyboard {
@@ -142,6 +189,15 @@ function cancelKeyboard(): InlineKeyboard {
   return new InlineKeyboard().text("⛔ Cancel", "cancel:scan");
 }
 
+function adminKeyboard(): InlineKeyboard {
+  return new InlineKeyboard()
+    .text("👥 Users", "admin:users")
+    .text("🏃 Active scans", "admin:active")
+    .row()
+    .text("📊 Stats", "admin:stats")
+    .text("🔄 Refresh", "admin:refresh");
+}
+
 interface ParsedArgs {
   count: number;
   genre: string | null;
@@ -182,9 +238,10 @@ async function runScrape(
   const rawChatId = ctx.chat?.id;
   if (rawChatId == null) return;
   const chatId: number = rawChatId;
+  const userId = ctx.from?.id ?? 0;
 
   const key = scanKey(chatId);
-  if (activeScans.has(key)) {
+  if (activeScanStates.has(key)) {
     await ctx.reply(
       "⚠️ A scrape is already running in this chat. Tap *Cancel* on the progress message first, or wait for it to finish.",
       { parse_mode: "Markdown" },
@@ -204,7 +261,19 @@ async function runScrape(
   }
 
   const state: ScanState = { cancelled: false, startedAt: Date.now() };
-  activeScans.set(key, state);
+  activeScanStates.set(key, state);
+  recordScrapeStart({
+    chatId,
+    userId,
+    username: ctx.from?.username ?? null,
+    firstName: ctx.from?.first_name ?? null,
+    startedAt: state.startedAt,
+    target,
+    genre: genre?.key ?? null,
+    sureship,
+    scanned: 0,
+    found: 0,
+  });
 
   const filterLine =
     `Genre: *${genre ? escapeMd(genre.key) : "any"}*` +
@@ -215,7 +284,7 @@ async function runScrape(
     `Target: *${target.toLocaleString()}*\n` +
     `${filterLine}\n\n` +
     `${escapeMd(progressBar(0, target))}\n` +
-    `Found: 0   ·   Scanned: 0   ·   Sources: —\n` +
+    `Found: 0   ·   Scanned: 0   ·   Sources: warming up\\.\\.\\.\n` +
     `Elapsed: 0\\.0s`;
 
   const status = await ctx.reply(initialText, {
@@ -227,20 +296,25 @@ async function runScrape(
   let scanned = 0;
   const sources = new Set<string>();
   let lastEdit = 0;
+  let lastRenderedSig = "";
 
   async function refreshProgress(force = false): Promise<void> {
     const now = Date.now();
     if (!force && now - lastEdit < PROGRESS_EDIT_INTERVAL_MS) return;
     lastEdit = now;
     const elapsed = (now - state.startedAt) / 1000;
+    const sourceLabel = sources.size
+      ? [...sources].join(", ")
+      : "warming up...";
+    const sig = `${verified.length}|${scanned}|${sourceLabel}|${elapsed.toFixed(1)}`;
+    if (sig === lastRenderedSig) return;
+    lastRenderedSig = sig;
     const text =
       `🛍 *Shopify Website Scraper*\n` +
       `Target: *${target.toLocaleString()}*\n` +
       `${filterLine}\n\n` +
       `${escapeMd(progressBar(verified.length, target))}\n` +
-      `Found: *${verified.length.toLocaleString()}*   ·   Scanned: ${scanned.toLocaleString()}   ·   Sources: ${
-        sources.size ? escapeMd([...sources].join(", ")) : "—"
-      }\n` +
+      `Found: *${verified.length.toLocaleString()}*   ·   Scanned: ${scanned.toLocaleString()}   ·   Sources: ${escapeMd(sourceLabel)}\n` +
       `Elapsed: ${escapeMd(elapsed.toFixed(1))}s`;
     try {
       await ctx.api.editMessageText(chatId, status.message_id, text, {
@@ -251,6 +325,12 @@ async function runScrape(
       // ignore (Telegram rejects identical edits)
     }
   }
+
+  // Periodic ticker so the elapsed time / "warming up" line updates even
+  // before the first batch of candidates arrives from Common Crawl.
+  const ticker = setInterval(() => {
+    void refreshProgress();
+  }, PROGRESS_EDIT_INTERVAL_MS);
 
   try {
     let buffer: string[] = [];
@@ -270,17 +350,21 @@ async function runScrape(
         VERIFY_CONCURRENCY,
         (store) => {
           scanned += 1;
+          updateScrapeProgress(chatId, scanned, verified.length);
           if (state.cancelled) {
             stopRequested = true;
             return false;
           }
           if (store) {
             verified.push(store);
+            updateScrapeProgress(chatId, scanned, verified.length);
             if (verified.length >= target) {
               stopRequested = true;
               return false;
             }
           }
+          // Fire-and-forget; throttled inside refreshProgress.
+          void refreshProgress();
           return true;
         },
       );
@@ -376,12 +460,148 @@ async function runScrape(
     logger.error({ err }, "Scrape failed");
     await ctx.reply(`❌ Scrape failed: ${(err as Error).message}`);
   } finally {
-    activeScans.delete(key);
+    clearInterval(ticker);
+    activeScanStates.delete(key);
+    recordScrapeFinish(chatId, userId, verified.length, scanned);
   }
+}
+
+function buildAdminPanelText(): string {
+  const stats = getStats();
+  const uptimeMs = Date.now() - stats.startedAt;
+  const active = listActiveScans();
+  const recent = listUsers(8, "lastSeen");
+  const lines: string[] = [];
+  lines.push(`🛠 *Admin Panel*`);
+  lines.push("");
+  lines.push(`*Bot uptime:* ${escapeMd(formatDuration(uptimeMs))}`);
+  lines.push(`*Total users:* ${getUserCount()}`);
+  lines.push(`*Total commands:* ${stats.totalCommands.toLocaleString()}`);
+  lines.push(`*Total scrapes:* ${stats.totalScrapes.toLocaleString()}`);
+  lines.push(
+    `*Total verified sites:* ${stats.totalSitesFound.toLocaleString()}`,
+  );
+  lines.push(
+    `*Total candidates scanned:* ${stats.totalCandidatesScanned.toLocaleString()}`,
+  );
+  lines.push("");
+  lines.push(`*Active scans \\(${active.length}\\):*`);
+  if (active.length === 0) {
+    lines.push("_none_");
+  } else {
+    for (const s of active.slice(0, 10)) {
+      const who = userLabel(s.username, s.firstName, s.userId);
+      const filter =
+        (s.genre ? s.genre : "any") + (s.sureship ? " · sureship" : "");
+      const elapsed = formatDuration(Date.now() - s.startedAt);
+      lines.push(
+        `• ${escapeMd(who)} \\(id:${s.userId}\\) → ${s.found}/${s.target} · ${escapeMd(filter)} · ${escapeMd(elapsed)}`,
+      );
+    }
+  }
+  lines.push("");
+  lines.push(`*Recent users \\(${Math.min(recent.length, 8)}\\):*`);
+  if (recent.length === 0) {
+    lines.push("_none yet_");
+  } else {
+    for (const u of recent) {
+      const who = userLabel(u.username, u.firstName, u.userId);
+      lines.push(
+        `• ${escapeMd(who)} \\(id:${u.userId}\\) — ${u.totalCommands} cmds · ${u.totalScrapes} scrapes · last ${escapeMd(formatRelative(u.lastSeen))}`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+function buildUsersListText(): string {
+  const all = listUsers(50, "totalCommands");
+  const lines: string[] = [];
+  lines.push(`👥 *All users \\(${getUserCount()} total, top ${Math.min(all.length, 50)} by activity\\)*`);
+  lines.push("");
+  if (all.length === 0) {
+    lines.push("_none yet_");
+    return lines.join("\n");
+  }
+  all.forEach((u, i) => {
+    const who = userLabel(u.username, u.firstName, u.userId);
+    lines.push(
+      `${i + 1}\\. ${escapeMd(who)} \\(id:${u.userId}\\)\n` +
+        `   ${u.totalCommands} cmds · ${u.totalScrapes} scrapes · ${u.totalSitesFound} sites · last ${escapeMd(formatRelative(u.lastSeen))}`,
+    );
+  });
+  return lines.join("\n");
+}
+
+function buildActiveScansText(): string {
+  const active = listActiveScans();
+  const lines: string[] = [];
+  lines.push(`🏃 *Active scans \\(${active.length}\\)*`);
+  lines.push("");
+  if (active.length === 0) {
+    lines.push("_no scrapes running right now_");
+    return lines.join("\n");
+  }
+  active.forEach((s, i) => {
+    const who = userLabel(s.username, s.firstName, s.userId);
+    const filter =
+      (s.genre ? s.genre : "any") + (s.sureship ? " · sureship" : "");
+    const elapsed = formatDuration(Date.now() - s.startedAt);
+    const pct =
+      s.target > 0
+        ? Math.round(Math.min(1, s.found / s.target) * 100)
+        : 0;
+    lines.push(
+      `${i + 1}\\. ${escapeMd(who)} \\(id:${s.userId}\\)\n` +
+        `   ${escapeMd(progressBar(s.found, s.target, 12))}\n` +
+        `   Found ${s.found}/${s.target} \\(${pct}%\\) · Scanned ${s.scanned} · Filter ${escapeMd(filter)} · ${escapeMd(elapsed)}`,
+    );
+  });
+  return lines.join("\n");
+}
+
+function buildStatsText(): string {
+  const stats = getStats();
+  const uptimeMs = Date.now() - stats.startedAt;
+  const lines: string[] = [];
+  lines.push(`📊 *Bot Stats*`);
+  lines.push("");
+  lines.push(`*Uptime:* ${escapeMd(formatDuration(uptimeMs))}`);
+  lines.push(`*Users:* ${getUserCount()}`);
+  lines.push(`*Active scans:* ${getActiveScanCount()}`);
+  lines.push(`*Total commands:* ${stats.totalCommands.toLocaleString()}`);
+  lines.push(`*Total scrapes:* ${stats.totalScrapes.toLocaleString()}`);
+  lines.push(
+    `*Total verified sites:* ${stats.totalSitesFound.toLocaleString()}`,
+  );
+  lines.push(
+    `*Total candidates scanned:* ${stats.totalCandidatesScanned.toLocaleString()}`,
+  );
+  return lines.join("\n");
 }
 
 export function createShopifyBot(token: string): Bot {
   const bot = new Bot(token);
+
+  // Track every interaction (commands, callbacks, plain messages).
+  bot.use(async (ctx, next) => {
+    if (ctx.from?.id) {
+      const command =
+        ctx.message?.text?.startsWith("/")
+          ? ctx.message.text.split(/\s+/)[0]
+          : ctx.callbackQuery
+            ? `cb:${ctx.callbackQuery.data ?? ""}`
+            : null;
+      recordInteraction({
+        userId: ctx.from.id,
+        username: ctx.from.username ?? null,
+        firstName: ctx.from.first_name ?? null,
+        lastName: ctx.from.last_name ?? null,
+        command,
+      });
+    }
+    await next();
+  });
 
   bot.command("start", async (ctx) => {
     await ctx.reply(
@@ -394,6 +614,7 @@ export function createShopifyBot(token: string): Bot {
         "`/scr <count>` — scrape that many verified stores",
         "`/scr <count> <genre>` — filter by genre (clothes, jewelry, beauty…)",
         "`/scr <count> <genre> sureship` — strict mode: well-stocked active stores only",
+        "`/whoami` — show your Telegram ID",
         "",
         "*Examples*",
         "• `/scr 50`",
@@ -418,9 +639,29 @@ export function createShopifyBot(token: string): Bot {
     );
   });
 
+  bot.command("whoami", async (ctx) => {
+    const u = ctx.from;
+    if (!u) {
+      await ctx.reply("Could not read your user info.");
+      return;
+    }
+    await ctx.reply(
+      [
+        "*Your Telegram identity*",
+        `User ID: \`${u.id}\``,
+        u.username ? `Username: @${u.username}` : null,
+        u.first_name ? `Name: ${u.first_name}${u.last_name ? " " + u.last_name : ""}` : null,
+        `Chat ID: \`${ctx.chat?.id ?? "?"}\``,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      { parse_mode: "Markdown" },
+    );
+  });
+
   bot.command("cancel", async (ctx) => {
     const key = scanKey(ctx.chat!.id);
-    const scan = activeScans.get(key);
+    const scan = activeScanStates.get(key);
     if (!scan) {
       await ctx.reply("Nothing to cancel — no scrape is running.");
       return;
@@ -459,6 +700,94 @@ export function createShopifyBot(token: string): Bot {
     await runScrape(ctx, parsed.count, parsed.genre, parsed.sureship);
   });
 
+  // ----- Admin commands -----
+  bot.command("admin", async (ctx) => {
+    if (!isAdmin(ctx)) {
+      const adminId = getAdminId();
+      await ctx.reply(
+        adminId
+          ? `🔒 Admin only. Your ID: \`${ctx.from?.id ?? "?"}\``
+          : `🔒 Admin not configured yet. Set the *TELEGRAM_ADMIN_ID* secret to your Telegram user ID. Yours is: \`${ctx.from?.id ?? "?"}\``,
+        { parse_mode: "Markdown" },
+      );
+      return;
+    }
+    await ctx.reply(buildAdminPanelText(), {
+      parse_mode: "MarkdownV2",
+      reply_markup: adminKeyboard(),
+    });
+  });
+
+  bot.command("users", async (ctx) => {
+    if (!isAdmin(ctx)) return;
+    await sendLong(ctx, buildUsersListText());
+  });
+
+  bot.command("active", async (ctx) => {
+    if (!isAdmin(ctx)) return;
+    await sendLong(ctx, buildActiveScansText());
+  });
+
+  bot.command("stats", async (ctx) => {
+    if (!isAdmin(ctx)) return;
+    await ctx.reply(buildStatsText(), { parse_mode: "MarkdownV2" });
+  });
+
+  bot.command("user", async (ctx) => {
+    if (!isAdmin(ctx)) return;
+    const arg = (ctx.match ?? "").trim();
+    const id = Number(arg);
+    if (!Number.isFinite(id)) {
+      await ctx.reply("Usage: `/user <userId>`", { parse_mode: "Markdown" });
+      return;
+    }
+    const u = getUser(id);
+    if (!u) {
+      await ctx.reply(`No user with ID ${id} has interacted with the bot.`);
+      return;
+    }
+    const who = userLabel(u.username, u.firstName, u.userId);
+    await ctx.reply(
+      [
+        `*User ${escapeMd(who)}*`,
+        `ID: \`${u.userId}\``,
+        u.username ? `Username: @${escapeMd(u.username)}` : null,
+        u.firstName ? `Name: ${escapeMd(u.firstName)}${u.lastName ? " " + escapeMd(u.lastName) : ""}` : null,
+        `First seen: ${escapeMd(formatRelative(u.firstSeen))}`,
+        `Last seen: ${escapeMd(formatRelative(u.lastSeen))}`,
+        `Total commands: ${u.totalCommands}`,
+        `Last command: ${u.lastCommand ? `\`${escapeMd(u.lastCommand)}\`` : "_none_"}`,
+        `Total scrapes: ${u.totalScrapes}`,
+        `Total verified sites: ${u.totalSitesFound}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      { parse_mode: "MarkdownV2" },
+    );
+  });
+
+  bot.command("broadcast", async (ctx) => {
+    if (!isAdmin(ctx)) return;
+    const message = (ctx.match ?? "").trim();
+    if (!message) {
+      await ctx.reply("Usage: `/broadcast <message>`", { parse_mode: "Markdown" });
+      return;
+    }
+    const ids = getAllUserIds();
+    let sent = 0;
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        await ctx.api.sendMessage(id, `📢 ${message}`);
+        sent += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    await ctx.reply(`Broadcast complete. Sent: ${sent}, failed: ${failed}.`);
+  });
+
+  // ----- Callbacks -----
   bot.callbackQuery(/^preset:(\d+)$/, async (ctx) => {
     const n = Number(ctx.match[1]);
     await ctx.answerCallbackQuery();
@@ -491,7 +820,7 @@ export function createShopifyBot(token: string): Bot {
 
   bot.callbackQuery("cancel:scan", async (ctx) => {
     const key = scanKey(ctx.chat!.id);
-    const scan = activeScans.get(key);
+    const scan = activeScanStates.get(key);
     if (!scan) {
       await ctx.answerCallbackQuery({ text: "No active scrape." });
       return;
@@ -503,6 +832,35 @@ export function createShopifyBot(token: string): Bot {
   bot.callbackQuery("help:show", async (ctx) => {
     await ctx.answerCallbackQuery();
     await sendHelp(ctx);
+  });
+
+  // Admin callbacks
+  bot.callbackQuery(/^admin:(.+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) {
+      await ctx.answerCallbackQuery({ text: "🔒 Admin only" });
+      return;
+    }
+    const action = ctx.match[1]!;
+    await ctx.answerCallbackQuery();
+    if (action === "users") {
+      await sendLong(ctx, buildUsersListText());
+    } else if (action === "active") {
+      await sendLong(ctx, buildActiveScansText());
+    } else if (action === "stats") {
+      await ctx.reply(buildStatsText(), { parse_mode: "MarkdownV2" });
+    } else if (action === "refresh") {
+      try {
+        await ctx.editMessageText(buildAdminPanelText(), {
+          parse_mode: "MarkdownV2",
+          reply_markup: adminKeyboard(),
+        });
+      } catch {
+        await ctx.reply(buildAdminPanelText(), {
+          parse_mode: "MarkdownV2",
+          reply_markup: adminKeyboard(),
+        });
+      }
+    }
   });
 
   bot.on("message:text", async (ctx) => {
@@ -540,6 +898,7 @@ async function sendHelp(ctx: Context): Promise<void> {
       "• Larger counts take longer because every store is verified live\\.",
       "• Tap *Cancel* anytime\\.",
       "• Type `/genres` for the recognized genre list \\(any other word also works as a keyword\\)\\.",
+      "• `/whoami` shows your own Telegram ID\\.",
     ].join("\n"),
     { parse_mode: "MarkdownV2", reply_markup: homeKeyboard() },
   );
@@ -559,6 +918,7 @@ export async function startShopifyBot(token: string): Promise<void> {
     { command: "scr", description: "Scrape Shopify websites (with filters)" },
     { command: "genres", description: "List recognized genres" },
     { command: "cancel", description: "Cancel current scrape" },
+    { command: "whoami", description: "Show your Telegram user ID" },
     { command: "help", description: "How the bot works" },
   ]);
   bot.start({
