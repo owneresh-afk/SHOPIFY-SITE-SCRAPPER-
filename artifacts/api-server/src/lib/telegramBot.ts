@@ -1,4 +1,4 @@
-import { Bot, InlineKeyboard, type Context } from "grammy";
+import { Bot, InlineKeyboard, InputFile, type Context } from "grammy";
 import { logger } from "./logger";
 import {
   scrapeShopifyStore,
@@ -7,6 +7,10 @@ import {
   ShopifyScrapeError,
   type ShopifyProduct,
 } from "./shopifyScraper";
+import { discoverShopifySites } from "./shopifyDiscovery";
+
+const MAX_DISCOVER = 100000;
+const INLINE_LIMIT = 50;
 
 const MAX_TELEGRAM_MSG = 3800;
 
@@ -300,6 +304,101 @@ export function createShopifyBot(token: string): Bot {
     await handleSearch(ctx, store, query);
   });
 
+  bot.command("scr", async (ctx) => {
+    const arg = (ctx.match ?? "").trim().split(/\s+/)[0];
+    const requested = Number(arg);
+    if (!arg || !Number.isFinite(requested) || requested < 1) {
+      await ctx.reply(
+        "Usage: `/scr <count>`\nExample: `/scr 50` returns 50 Shopify sites.\nMax: 100000.",
+        { parse_mode: "Markdown" },
+      );
+      return;
+    }
+    const target = Math.min(MAX_DISCOVER, Math.floor(requested));
+
+    await ctx.replyWithChatAction("typing");
+    const status = await ctx.reply(
+      `🌐 Discovering up to *${target.toLocaleString()}* Shopify sites…\nThis can take a while for large counts.`,
+      { parse_mode: "Markdown" },
+    );
+
+    let lastEdit = Date.now();
+    let lastShownCount = 0;
+    try {
+      const result = await discoverShopifySites(target, {
+        onProgress: async (count) => {
+          const now = Date.now();
+          if (now - lastEdit < 4000 || count === lastShownCount) return;
+          lastEdit = now;
+          lastShownCount = count;
+          try {
+            await ctx.api.editMessageText(
+              ctx.chat!.id,
+              status.message_id,
+              `🌐 Discovering Shopify sites… *${count.toLocaleString()}* / ${target.toLocaleString()}`,
+              { parse_mode: "Markdown" },
+            );
+          } catch {
+            // ignore edit failures (e.g. message identical)
+          }
+        },
+      });
+
+      await ctx.api
+        .deleteMessage(ctx.chat!.id, status.message_id)
+        .catch(() => {});
+
+      if (result.sites.length === 0) {
+        await ctx.reply(
+          "🟡 Could not discover any Shopify sites right now. The discovery sources may be rate-limited — try again in a minute.",
+        );
+        return;
+      }
+
+      const summary =
+        `✅ Found *${result.sites.length.toLocaleString()}* Shopify site${result.sites.length === 1 ? "" : "s"}` +
+        ` in ${(result.durationMs / 1000).toFixed(1)}s\n` +
+        `Sources: ${result.sources.length ? result.sources.join(", ") : "—"}`;
+
+      if (result.sites.length <= INLINE_LIMIT) {
+        const list = result.sites
+          .map((host, i) => `${i + 1}\\. \`${escapeMd(host)}\``)
+          .join("\n");
+        await sendLong(ctx, `${escapeMd(summary)}\n\n${list}`);
+        await ctx.reply(
+          "Tip: send any of these domains back to me to scrape its products.",
+        );
+      } else {
+        const fileBody = result.sites.join("\n") + "\n";
+        const fileName = `shopify_sites_${result.sites.length}.txt`;
+        await ctx.replyWithDocument(
+          new InputFile(Buffer.from(fileBody, "utf8"), fileName),
+          {
+            caption:
+              `Found ${result.sites.length.toLocaleString()} Shopify sites in ${(result.durationMs / 1000).toFixed(1)}s.\n` +
+              `Sources: ${result.sources.length ? result.sources.join(", ") : "—"}\n` +
+              `Send any domain from the list back to me to scrape its products.`,
+          },
+        );
+      }
+
+      if (result.sites.length < target) {
+        await ctx.reply(
+          `ℹ️ Only ${result.sites.length.toLocaleString()} unique sites were available from the public indexes (you asked for ${target.toLocaleString()}).`,
+        );
+      }
+    } catch (err) {
+      logger.error({ err }, "Shopify discovery failed");
+      await ctx.api
+        .editMessageText(
+          ctx.chat!.id,
+          status.message_id,
+          `❌ Discovery failed: ${(err as Error).message}`,
+        )
+        .catch(() => ctx.reply(`❌ Discovery failed: ${(err as Error).message}`));
+    }
+  });
+
   bot.callbackQuery(/^detail:(.+):(.+)$/, async (ctx) => {
     const domain = ctx.match[1]!;
     const handle = ctx.match[2]!;
@@ -342,6 +441,7 @@ export async function startShopifyBot(token: string): Promise<void> {
     { command: "help", description: "How to use the bot" },
     { command: "scrape", description: "Scrape products from a Shopify store" },
     { command: "search", description: "Search products in a Shopify store" },
+    { command: "scr", description: "Discover N Shopify sites (max 100000)" },
   ]);
   bot.start({
     onStart: (info) => {

@@ -33,7 +33,8 @@ Lives inside the `@workspace/api-server` artifact and starts automatically when 
 - HTTP endpoints (also wired through Express):
   - `GET /api/shopify/scrape?domain=<store.myshopify.com>&limit=<n>`
   - `GET /api/shopify/search?domain=<store.myshopify.com>&q=<query>`
-- Bot commands: `/start`, `/help`, `/scrape <store> [limit]`, `/search <store> <query>`. Plain messages containing a `*.myshopify.com` URL trigger a scrape.
+- Bot commands: `/start`, `/help`, `/scrape <store> [limit]`, `/search <store> <query>`, `/scr <count>` (discover up to 100000 Shopify sites via Common Crawl + DuckDuckGo HTML; results <=50 inline, larger as `.txt` attachment). Plain messages containing a `*.myshopify.com` URL trigger a scrape.
+- Discovery module: `artifacts/api-server/src/lib/shopifyDiscovery.ts`
 - `grammy` is externalized in `build.mjs` because it does platform-specific dynamic requires.
 
 See the `pnpm-workspace` skill for workspace structure, TypeScript setup, and package details.
