@@ -1,5 +1,6 @@
 import app from "./app";
 import { logger } from "./lib/logger";
+import { startShopifyBot } from "./lib/telegramBot";
 
 const rawPort = process.env["PORT"];
 
@@ -23,3 +24,14 @@ app.listen(port, (err) => {
 
   logger.info({ port }, "Server listening");
 });
+
+const telegramToken = process.env["TELEGRAM_BOT_TOKEN"];
+if (telegramToken) {
+  startShopifyBot(telegramToken).catch((err) => {
+    logger.error({ err }, "Failed to start Telegram bot");
+  });
+} else {
+  logger.warn(
+    "TELEGRAM_BOT_TOKEN not set — Telegram bot is disabled. HTTP endpoints still work.",
+  );
+}
