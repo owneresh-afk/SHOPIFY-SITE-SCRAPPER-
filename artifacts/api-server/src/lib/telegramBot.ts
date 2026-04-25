@@ -7,9 +7,12 @@ import {
 import { logger } from "./logger";
 import { streamShopifyCandidates } from "./shopifyDiscovery";
 import {
+  resolveCountry,
   resolveGenre,
+  listKnownCountries,
   listKnownGenres,
   verifyBatch,
+  type CountrySpec,
   type VerifiedStore,
 } from "./shopifyVerifier";
 import {
@@ -138,48 +141,76 @@ function homeKeyboard(): InlineKeyboard {
     .text("📖 How it works", "help:show");
 }
 
-function genrePickerKeyboard(count: number): InlineKeyboard {
+function runCb(
+  count: number,
+  genre: string | null,
+  sureship: boolean,
+  country: string | null,
+): string {
+  return `run:${count}:${genre ?? "_"}:${sureship ? "1" : "0"}:${country ?? "_"}`;
+}
+
+function genrePickerKeyboard(count: number, country: string | null = null): InlineKeyboard {
+  const c = country;
   return new InlineKeyboard()
-    .text("👕 Clothes", `run:${count}:clothes:0`)
-    .text("💍 Jewelry", `run:${count}:jewelry:0`)
-    .text("💄 Beauty", `run:${count}:beauty:0`)
+    .text("👕 Clothes", runCb(count, "clothes", false, c))
+    .text("💍 Jewelry", runCb(count, "jewelry", false, c))
+    .text("💄 Beauty", runCb(count, "beauty", false, c))
     .row()
-    .text("🏠 Home", `run:${count}:home:0`)
-    .text("🐾 Pets", `run:${count}:pets:0`)
-    .text("👟 Shoes", `run:${count}:shoes:0`)
+    .text("🏠 Home", runCb(count, "home", false, c))
+    .text("🐾 Pets", runCb(count, "pets", false, c))
+    .text("👟 Shoes", runCb(count, "shoes", false, c))
     .row()
-    .text("📱 Electronics", `run:${count}:electronics:0`)
-    .text("🍫 Food", `run:${count}:food:0`)
-    .text("🎒 Bags", `run:${count}:bags:0`)
+    .text("📱 Electronics", runCb(count, "electronics", false, c))
+    .text("🍫 Food", runCb(count, "food", false, c))
+    .text("🎒 Bags", runCb(count, "bags", false, c))
     .row()
-    .text("🏅 Sports", `run:${count}:sports:0`)
-    .text("🧸 Toys", `run:${count}:toys:0`)
-    .text("⌚ Watches", `run:${count}:watches:0`)
+    .text("🏅 Sports", runCb(count, "sports", false, c))
+    .text("🧸 Toys", runCb(count, "toys", false, c))
+    .text("⌚ Watches", runCb(count, "watches", false, c))
     .row()
-    .text("⏭ Skip — any genre", `run:${count}:_:0`);
+    .text("⏭ Skip — any genre", runCb(count, null, false, c));
+}
+
+function countryPickerKeyboard(
+  count: number,
+  genre: string | null,
+  sureship: boolean,
+): InlineKeyboard {
+  return new InlineKeyboard()
+    .text("🇮🇳 India", runCb(count, genre, sureship, "india"))
+    .text("🇺🇸 USA", runCb(count, genre, sureship, "usa"))
+    .text("🇬🇧 UK", runCb(count, genre, sureship, "uk"))
+    .row()
+    .text("🇨🇦 Canada", runCb(count, genre, sureship, "canada"))
+    .text("🇦🇺 Australia", runCb(count, genre, sureship, "australia"))
+    .text("🇩🇪 Germany", runCb(count, genre, sureship, "germany"))
+    .row()
+    .text("🇫🇷 France", runCb(count, genre, sureship, "france"))
+    .text("🇦🇪 UAE", runCb(count, genre, sureship, "uae"))
+    .text("🇸🇬 Singapore", runCb(count, genre, sureship, "singapore"))
+    .row()
+    .text("🇯🇵 Japan", runCb(count, genre, sureship, "japan"))
+    .text("🇧🇷 Brazil", runCb(count, genre, sureship, "brazil"))
+    .text("🇲🇽 Mexico", runCb(count, genre, sureship, "mexico"))
+    .row()
+    .text("🌍 Any country", runCb(count, genre, sureship, null));
 }
 
 function postRunKeyboard(
   count: number,
   genre: string | null,
   sureship: boolean,
+  country: string | null,
 ): InlineKeyboard {
   const kb = new InlineKeyboard()
-    .text(
-      "🔁 Run again",
-      `run:${count}:${genre ?? "_"}:${sureship ? "1" : "0"}`,
-    )
-    .text("🎯 Pick a genre", `pick:${count}`);
+    .text("🔁 Run again", runCb(count, genre, sureship, country))
+    .text("🎯 Pick a genre", `pick:${count}:${country ?? "_"}`);
+  kb.row().text("🌍 Pick a country", `cpick:${count}:${genre ?? "_"}:${sureship ? "1" : "0"}`);
   if (!sureship) {
-    kb.row().text(
-      "✅ Add SureShip filter",
-      `run:${count}:${genre ?? "_"}:1`,
-    );
+    kb.row().text("✅ Add SureShip filter", runCb(count, genre, true, country));
   } else {
-    kb.row().text(
-      "🚫 Remove SureShip filter",
-      `run:${count}:${genre ?? "_"}:0`,
-    );
+    kb.row().text("🚫 Remove SureShip filter", runCb(count, genre, false, country));
   }
   kb.row().text("📖 How it works", "help:show");
   return kb;
@@ -202,30 +233,57 @@ interface ParsedArgs {
   count: number;
   genre: string | null;
   sureship: boolean;
+  country: string | null;
   error?: string;
 }
 
 function parseScrArgs(raw: string): ParsedArgs {
   const tokens = raw.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) {
-    return { count: 0, genre: null, sureship: false, error: "missing-count" };
+    return { count: 0, genre: null, sureship: false, country: null, error: "missing-count" };
   }
   const countToken = tokens.shift()!;
   const n = Number(countToken);
   if (!Number.isFinite(n) || n < 1) {
-    return { count: 0, genre: null, sureship: false, error: "bad-count" };
+    return { count: 0, genre: null, sureship: false, country: null, error: "bad-count" };
   }
+  // Walk remaining tokens left to right, classifying each as
+  // sureship-flag, country, or part of the genre phrase.
   let sureship = false;
-  const lastIdx = tokens.length - 1;
-  if (lastIdx >= 0 && tokens[lastIdx]!.toLowerCase() === "sureship") {
-    sureship = true;
-    tokens.pop();
+  let country: string | null = null;
+  const genreParts: string[] = [];
+  // Greedy multi-word country match: try longest run first.
+  const remaining = tokens.map((t) => t.toLowerCase());
+  let i = 0;
+  while (i < remaining.length) {
+    const tok = remaining[i]!;
+    if (tok === "sureship" || tok === "sure-ship" || tok === "sure_ship") {
+      sureship = true;
+      i += 1;
+      continue;
+    }
+    // Try multi-word country matches up to 3 tokens
+    let matched = false;
+    for (let span = Math.min(3, remaining.length - i); span >= 1; span--) {
+      const phrase = remaining.slice(i, i + span).join(" ");
+      const c = resolveCountry(phrase);
+      if (c && country == null) {
+        country = c.key;
+        i += span;
+        matched = true;
+        break;
+      }
+    }
+    if (matched) continue;
+    genreParts.push(tok);
+    i += 1;
   }
-  const genre = tokens.length > 0 ? tokens.join(" ").toLowerCase() : null;
+  const genre = genreParts.length > 0 ? genreParts.join(" ") : null;
   return {
     count: Math.min(MAX_DISCOVER, Math.floor(n)),
     genre,
     sureship,
+    country,
   };
 }
 
@@ -234,6 +292,7 @@ async function runScrape(
   count: number,
   genreInput: string | null,
   sureship: boolean,
+  countryInput: string | null = null,
 ): Promise<void> {
   const rawChatId = ctx.chat?.id;
   if (rawChatId == null) return;
@@ -259,6 +318,15 @@ async function runScrape(
     );
     return;
   }
+  const country: CountrySpec | null = countryInput
+    ? resolveCountry(countryInput)
+    : null;
+  if (countryInput && !country) {
+    await ctx.reply(
+      `❌ Could not understand country "${countryInput}". Try names like: india, usa, uk, canada, australia, germany, france, uae, singapore, japan, brazil.`,
+    );
+    return;
+  }
 
   const state: ScanState = { cancelled: false, startedAt: Date.now() };
   activeScanStates.set(key, state);
@@ -277,7 +345,8 @@ async function runScrape(
 
   const filterLine =
     `Genre: *${genre ? escapeMd(genre.key) : "any"}*` +
-    `   ·   Mode: *${sureship ? "SureShip ✅" : "Standard"}*`;
+    `   ·   Mode: *${sureship ? "SureShip ✅" : "Standard"}*` +
+    (country ? `   ·   Ships to: *${escapeMd(country.display)} 🌍*` : "");
 
   const initialText =
     `🛍 *Shopify Website Scraper*\n` +
@@ -346,7 +415,7 @@ async function runScrape(
       let stopRequested = false;
       await verifyBatch(
         batch,
-        { genre, sureship },
+        { genre, sureship, country },
         VERIFY_CONCURRENCY,
         (store) => {
           scanned += 1;
@@ -395,7 +464,7 @@ async function runScrape(
         state.cancelled
           ? "🛑 Scrape cancelled. No verified stores returned."
           : "🟡 No verified Shopify stores matched your filters. Try a broader genre, drop the SureShip filter, or try again later.",
-        { reply_markup: postRunKeyboard(target, genre?.key ?? null, sureship) },
+        { reply_markup: postRunKeyboard(target, genre?.key ?? null, sureship, country?.key ?? null) },
       );
       return;
     }
@@ -429,16 +498,16 @@ async function runScrape(
       const header =
         "# domain\tproducts\tin_stock\tvendor\n" +
         `# generated_at=${new Date().toISOString()}\n` +
-        `# filter_genre=${genre?.key ?? "any"}\tsureship=${sureship ? "1" : "0"}\n`;
+        `# filter_genre=${genre?.key ?? "any"}\tsureship=${sureship ? "1" : "0"}\tships_to=${country?.code ?? "any"}\n`;
       const fileName = `shopify_sites_${verified.length}${
         genre ? `_${genre.key}` : ""
-      }${sureship ? "_sureship" : ""}.tsv`;
+      }${sureship ? "_sureship" : ""}${country ? `_${country.code}` : ""}.tsv`;
       await ctx.replyWithDocument(
         new InputFile(Buffer.from(header + fileBody, "utf8"), fileName),
         {
           caption:
             `Verified ${verified.length.toLocaleString()} Shopify websites in ${formatDuration(elapsed)}.\n` +
-            `Genre: ${genre?.key ?? "any"} · Mode: ${sureship ? "SureShip" : "Standard"}\n` +
+            `Genre: ${genre?.key ?? "any"} · Mode: ${sureship ? "SureShip" : "Standard"}${country ? ` · Ships to: ${country.display}` : ""}\n` +
             `Scanned ${scanned.toLocaleString()} candidates.`,
         },
       );
@@ -448,12 +517,12 @@ async function runScrape(
       await ctx.reply(
         `ℹ️ Only ${verified.length.toLocaleString()} stores passed the filters (you asked for ${target.toLocaleString()}). The public indexes may not have more matching stores right now.`,
         {
-          reply_markup: postRunKeyboard(target, genre?.key ?? null, sureship),
+          reply_markup: postRunKeyboard(target, genre?.key ?? null, sureship, country?.key ?? null),
         },
       );
     } else {
       await ctx.reply("What next?", {
-        reply_markup: postRunKeyboard(target, genre?.key ?? null, sureship),
+        reply_markup: postRunKeyboard(target, genre?.key ?? null, sureship, country?.key ?? null),
       });
     }
   } catch (err) {
@@ -614,12 +683,14 @@ export function createShopifyBot(token: string): Bot {
         "`/scr <count>` — scrape that many verified stores",
         "`/scr <count> <genre>` — filter by genre (clothes, jewelry, beauty…)",
         "`/scr <count> <genre> sureship` — strict mode: well-stocked active stores only",
+        "`/scr <count> <genre> sureship <country>` — also verify the store ships to that country",
         "`/whoami` — show your Telegram ID",
         "",
         "*Examples*",
         "• `/scr 50`",
         "• `/scr 50 clothes`",
         "• `/scr 50 clothes sureship`",
+        "• `/scr 50 clothes sureship india`",
         "",
         "Tap a button below or send any number to start.",
       ].join("\n"),
@@ -679,11 +750,13 @@ export function createShopifyBot(token: string): Bot {
           "`/scr <count>` — scrape that many stores",
           "`/scr <count> <genre>` — filter by genre",
           "`/scr <count> <genre> sureship` — strict mode",
+          "`/scr <count> <genre> sureship <country>` — verify ships-to country",
           "",
           "*Examples*",
           "`/scr 50`",
           "`/scr 50 clothes`",
           "`/scr 50 clothes sureship`",
+          "`/scr 50 clothes sureship india`",
           "",
           `Max: ${MAX_DISCOVER.toLocaleString()}`,
         ].join("\n"),
@@ -697,7 +770,7 @@ export function createShopifyBot(token: string): Bot {
       });
       return;
     }
-    await runScrape(ctx, parsed.count, parsed.genre, parsed.sureship);
+    await runScrape(ctx, parsed.count, parsed.genre, parsed.sureship, parsed.country);
   });
 
   // ----- Admin commands -----
@@ -791,31 +864,47 @@ export function createShopifyBot(token: string): Bot {
   bot.callbackQuery(/^preset:(\d+)$/, async (ctx) => {
     const n = Number(ctx.match[1]);
     await ctx.answerCallbackQuery();
-    await runScrape(ctx, n, null, false);
+    await runScrape(ctx, n, null, false, null);
   });
 
   bot.callbackQuery(/^genre:(.+)$/, async (ctx) => {
     const genre = ctx.match[1]!;
     await ctx.answerCallbackQuery();
-    await runScrape(ctx, 30, genre, false);
+    await runScrape(ctx, 30, genre, false, null);
   });
 
-  bot.callbackQuery(/^pick:(\d+)$/, async (ctx) => {
+  bot.callbackQuery(/^pick:(\d+):([^:]+)$/, async (ctx) => {
     const count = Number(ctx.match[1]);
+    const countryRaw = ctx.match[2]!;
+    const country = countryRaw === "_" ? null : countryRaw;
     await ctx.answerCallbackQuery();
     await ctx.reply(`🎯 Pick a genre for *${count}* stores:`, {
       parse_mode: "Markdown",
-      reply_markup: genrePickerKeyboard(count),
+      reply_markup: genrePickerKeyboard(count, country),
     });
   });
 
-  bot.callbackQuery(/^run:(\d+):([^:]+):(0|1)$/, async (ctx) => {
+  bot.callbackQuery(/^cpick:(\d+):([^:]+):(0|1)$/, async (ctx) => {
     const count = Number(ctx.match[1]);
     const genreRaw = ctx.match[2]!;
     const genre = genreRaw === "_" ? null : genreRaw;
     const sureship = ctx.match[3] === "1";
     await ctx.answerCallbackQuery();
-    await runScrape(ctx, count, genre, sureship);
+    await ctx.reply(`🌍 Pick a country to verify shipping for *${count}* stores:`, {
+      parse_mode: "Markdown",
+      reply_markup: countryPickerKeyboard(count, genre, sureship),
+    });
+  });
+
+  bot.callbackQuery(/^run:(\d+):([^:]+):(0|1):([^:]+)$/, async (ctx) => {
+    const count = Number(ctx.match[1]);
+    const genreRaw = ctx.match[2]!;
+    const genre = genreRaw === "_" ? null : genreRaw;
+    const sureship = ctx.match[3] === "1";
+    const countryRaw = ctx.match[4]!;
+    const country = countryRaw === "_" ? null : countryRaw;
+    await ctx.answerCallbackQuery();
+    await runScrape(ctx, count, genre, sureship, country);
   });
 
   bot.callbackQuery("cancel:scan", async (ctx) => {
@@ -868,11 +957,11 @@ export function createShopifyBot(token: string): Bot {
     if (text.startsWith("/")) return;
     const parsed = parseScrArgs(text);
     if (!parsed.error) {
-      await runScrape(ctx, parsed.count, parsed.genre, parsed.sureship);
+      await runScrape(ctx, parsed.count, parsed.genre, parsed.sureship, parsed.country);
       return;
     }
     await ctx.reply(
-      "Send a number, or use `/scr <count> [genre] [sureship]`. Example: `/scr 50 clothes sureship`.",
+      "Send a number, or use `/scr <count> [genre] [sureship] [country]`. Example: `/scr 50 clothes sureship india`.",
       { parse_mode: "Markdown", reply_markup: homeKeyboard() },
     );
   });
@@ -893,11 +982,13 @@ async function sendHelp(ctx: Context): Promise<void> {
       "2\\. I verify each one by hitting its public `/products\\.json` endpoint — only *real, live* stores with at least one product are returned\\.",
       "3\\. If you specify a genre, I check that the store actually sells that kind of product\\.",
       "4\\. *SureShip* mode is strict: store must have at least 10 products, at least 3 in stock, and at least 5 with real prices — i\\.e\\. operational and ready to ship\\.",
+      "5\\. If you specify a country \\(e\\.g\\. `/scr 50 clothes sureship india`\\), I scrape the store's public shipping policy page and only return stores that explicitly ship to that country \\(or worldwide\\)\\.",
       "",
       "*Tips*",
       "• Larger counts take longer because every store is verified live\\.",
       "• Tap *Cancel* anytime\\.",
       "• Type `/genres` for the recognized genre list \\(any other word also works as a keyword\\)\\.",
+      "• Country names: india, usa, uk, canada, australia, germany, france, uae, singapore, japan, brazil and more\\.",
       "• `/whoami` shows your own Telegram ID\\.",
     ].join("\n"),
     { parse_mode: "MarkdownV2", reply_markup: homeKeyboard() },
