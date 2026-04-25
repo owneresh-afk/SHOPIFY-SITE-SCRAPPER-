@@ -29,8 +29,9 @@ pnpm workspace monorepo using TypeScript. Each package manages its own dependenc
 Lives inside the `@workspace/api-server` artifact and starts automatically when `TELEGRAM_BOT_TOKEN` is set.
 
 - Bot module: `artifacts/api-server/src/lib/telegramBot.ts` (uses `grammy`, long polling)
-- Discovery module: `artifacts/api-server/src/lib/shopifyDiscovery.ts` (sources: Common Crawl public web index + DuckDuckGo HTML search)
-- Bot commands: `/start`, `/help`, `/scr <count>` — scrapes that many `.myshopify.com` websites (max 100000). Results <=50 are sent inline; larger results are sent as a `.txt` file attachment. Sending a plain number is treated as `/scr <number>`.
+- Discovery module: `artifacts/api-server/src/lib/shopifyDiscovery.ts` — async generator that streams candidate `.myshopify.com` hostnames from Common Crawl's public web index and DuckDuckGo HTML search.
+- Verifier module: `artifacts/api-server/src/lib/shopifyVerifier.ts` — confirms each candidate is a real, live store via `/products.json`, with optional genre filter and SureShip strict mode. Uses bounded-concurrency worker pool.
+- Bot commands: `/start`, `/help`, `/genres`, `/cancel`, `/scr <count> [genre] [sureship]` — scrapes that many *verified* `.myshopify.com` websites (max 100000), optionally filtered by genre keyword (clothes, jewelry, beauty, …) and SureShip strict mode (>=10 products, >=3 in stock, >=5 priced). Results <=30 are sent inline with vendor and stock info; larger results are sent as a TSV file attachment. Inline keyboards provide quick-pick buttons, genre picker, run-again, toggle SureShip, and cancel-while-running. Plain text is parsed as `/scr <args>`.
 - `grammy` is externalized in `build.mjs` because it does platform-specific dynamic requires.
 
 See the `pnpm-workspace` skill for workspace structure, TypeScript setup, and package details.
