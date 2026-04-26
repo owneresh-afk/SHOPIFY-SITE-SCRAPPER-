@@ -4,6 +4,8 @@ const USER_AGENT =
   "Mozilla/5.0 (compatible; ShopifyScraperBot/1.0; +https://replit.com)";
 
 const FETCH_TIMEOUT_MS = 30000;
+const STREAM_TIMEOUT_MS = 90000; // total budget for streaming a single page
+const CC_PAGE_SIZE = 2000; // smaller pages stream faster on slow networks
 
 async function fetchWithTimeout(
   url: string,
@@ -23,6 +25,59 @@ async function fetchWithTimeout(
     });
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/**
+ * Streams a URL's response body and yields one decoded line at a time.
+ * Yields as bytes arrive — does NOT wait for the full download. This is
+ * critical for Common Crawl pages, which can be 50+ MB and take 20+ seconds
+ * to fully download on cloud hosts in distant regions.
+ */
+async function* streamLines(
+  url: string,
+  totalTimeoutMs = STREAM_TIMEOUT_MS,
+): AsyncGenerator<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), totalTimeoutMs);
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      headers: { "User-Agent": USER_AGENT },
+      signal: controller.signal,
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+  if (!res.ok || !res.body) {
+    clearTimeout(timer);
+    return;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buf = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (line) yield line;
+      }
+    }
+    buf += decoder.decode();
+    if (buf) yield buf;
+  } finally {
+    clearTimeout(timer);
+    try {
+      reader.releaseLock();
+    } catch {
+      // already released
+    }
   }
 }
 
@@ -84,54 +139,46 @@ export async function* streamShopifyCandidates(
     let sourceAnnounced = false;
     while (page < 1000) {
       if (opts.shouldCancel?.()) return;
-      const url = `https://index.commoncrawl.org/${crawl}-index?url=*.myshopify.com&output=json&pageSize=10000&page=${page}`;
-      let res: Response;
+      const url = `https://index.commoncrawl.org/${crawl}-index?url=*.myshopify.com&output=json&pageSize=${CC_PAGE_SIZE}&page=${page}`;
+      let yieldedFromPage = 0;
+      let sawAnyLine = false;
       try {
-        res = await fetchWithTimeout(url);
-      } catch (err) {
-        logger.warn({ err, crawl, page }, "Common Crawl fetch failed");
-        break;
-      }
-      if (!res.ok) {
-        if (res.status === 429) {
-          await new Promise((r) => setTimeout(r, 2000));
-          continue;
+        for await (const line of streamLines(url)) {
+          sawAnyLine = true;
+          try {
+            const obj = JSON.parse(line) as { url?: string };
+            if (!obj.url) continue;
+            const host = extractHostname(obj.url);
+            if (!host || !isInteresting(host)) continue;
+            if (seen.has(host)) continue;
+            seen.add(host);
+            if (!sourceAnnounced) {
+              sourceAnnounced = true;
+              opts.onSource?.(`commoncrawl:${crawl}`);
+            }
+            yieldedFromPage++;
+            yield host;
+            if (opts.shouldCancel?.()) return;
+          } catch {
+            // malformed line — skip
+          }
         }
-        if (res.status === 404 && page === 0) break;
+      } catch (err) {
+        logger.warn({ err, crawl, page }, "Common Crawl stream failed");
         break;
       }
-      const text = await res.text();
-      if (!text.trim()) {
+      if (!sawAnyLine) {
         consecutiveEmpty++;
         if (consecutiveEmpty >= 2) break;
-        page++;
-        continue;
+      } else {
+        consecutiveEmpty = 0;
       }
-      consecutiveEmpty = 0;
-      let yieldedFromPage = 0;
-      for (const line of text.split("\n")) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          const obj = JSON.parse(trimmed) as { url?: string };
-          if (!obj.url) continue;
-          const host = extractHostname(obj.url);
-          if (!host || !isInteresting(host)) continue;
-          if (seen.has(host)) continue;
-          seen.add(host);
-          if (!sourceAnnounced) {
-            sourceAnnounced = true;
-            opts.onSource?.(`commoncrawl:${crawl}`);
-          }
-          yieldedFromPage++;
-          yield host;
-          if (opts.shouldCancel?.()) return;
-        } catch {
-          // skip malformed line
-        }
-      }
-      if (yieldedFromPage === 0) {
-        // page returned only domains we'd already seen
+      // Light log once per crawl to aid Render-side diagnostics.
+      if (page === 0) {
+        logger.info(
+          { crawl, yielded: yieldedFromPage, totalSeen: seen.size },
+          "Common Crawl page 0 done",
+        );
       }
       page++;
     }
