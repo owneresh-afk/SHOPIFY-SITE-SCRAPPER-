@@ -482,7 +482,7 @@ async function runScrape(
         }
         await ctx.reply(
           [
-            `🟡 *0 verified stores* matched after scanning *${scanned.toLocaleString()}* candidates.`,
+            `🟡 *0 verified stores* matched after scanning *${escapeMd(scanned.toLocaleString())}* candidates\\.`,
             `Active filters: ${escapeMd(filterSummary)}`,
             "",
             "*Things to try:*",

@@ -131,6 +131,76 @@ export async function* streamShopifyCandidates(
     return true;
   }
 
+  // ─── Source 1: Anubis (jldc.me) ───────────────────────────────────────
+  // Aggregated cert-transparency / passive-DNS list of myshopify subdomains.
+  // Returns thousands of hosts in ~2-3s and works even when Common Crawl is
+  // unreachable (which happens periodically from cloud hosts like Render).
+  try {
+    if (!opts.shouldCancel?.()) {
+      const res = await fetchWithTimeout(
+        "https://jldc.me/anubis/subdomains/myshopify.com",
+        {},
+        15000,
+      );
+      if (res.ok) {
+        const list = (await res.json()) as string[];
+        if (Array.isArray(list)) {
+          let announced = false;
+          let added = 0;
+          for (const raw of list) {
+            if (typeof raw !== "string") continue;
+            const host = raw.toLowerCase().trim();
+            if (!isInteresting(host) || seen.has(host)) continue;
+            seen.add(host);
+            if (!announced) {
+              announced = true;
+              opts.onSource?.("anubis");
+            }
+            added++;
+            yield host;
+            if (opts.shouldCancel?.()) return;
+          }
+          logger.info({ added, totalSeen: seen.size }, "Anubis source done");
+        }
+      }
+    }
+  } catch (err) {
+    logger.warn({ err }, "Anubis source failed");
+  }
+
+  // ─── Source 2: HackerTarget hostsearch ────────────────────────────────
+  // Small but fast (~50 hosts in <2s). Useful as an additional probe.
+  try {
+    if (!opts.shouldCancel?.()) {
+      const res = await fetchWithTimeout(
+        "https://api.hackertarget.com/hostsearch/?q=myshopify.com",
+        {},
+        10000,
+      );
+      if (res.ok) {
+        const text = await res.text();
+        let announced = false;
+        let added = 0;
+        for (const line of text.split("\n")) {
+          const host = line.split(",")[0]?.toLowerCase().trim();
+          if (!host || !isInteresting(host) || seen.has(host)) continue;
+          seen.add(host);
+          if (!announced) {
+            announced = true;
+            opts.onSource?.("hackertarget");
+          }
+          added++;
+          yield host;
+          if (opts.shouldCancel?.()) return;
+        }
+        logger.info({ added, totalSeen: seen.size }, "HackerTarget source done");
+      }
+    }
+  } catch (err) {
+    logger.warn({ err }, "HackerTarget source failed");
+  }
+
+  // ─── Source 3: Common Crawl ───────────────────────────────────────────
   const crawls = await listCommonCrawlIds();
   for (const crawl of crawls) {
     if (opts.shouldCancel?.()) return;
