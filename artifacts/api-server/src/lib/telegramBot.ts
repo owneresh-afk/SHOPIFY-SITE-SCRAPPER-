@@ -460,12 +460,40 @@ async function runScrape(
       .catch(() => {});
 
     if (verified.length === 0) {
-      await ctx.reply(
-        state.cancelled
-          ? "🛑 Scrape cancelled. No verified stores returned."
-          : "🟡 No verified Shopify stores matched your filters. Try a broader genre, drop the SureShip filter, or try again later.",
-        { reply_markup: postRunKeyboard(target, genre?.key ?? null, sureship, country?.key ?? null) },
-      );
+      if (state.cancelled) {
+        await ctx.reply(
+          `🛑 Scrape cancelled. Scanned ${scanned.toLocaleString()} candidates, no verified stores returned.`,
+          { reply_markup: postRunKeyboard(target, genre?.key ?? null, sureship, country?.key ?? null) },
+        );
+      } else {
+        const activeFilters: string[] = [];
+        if (genre) activeFilters.push(`genre=${genre.key}`);
+        if (sureship) activeFilters.push("sureship");
+        if (country) activeFilters.push(`ships_to=${country.display}`);
+        const filterSummary = activeFilters.length
+          ? activeFilters.join(" · ")
+          : "no filters";
+        const hints: string[] = [];
+        if (country) hints.push("• Drop the country filter (most stores have no public shipping policy)");
+        if (sureship) hints.push("• Drop the *sureship* flag (most candidates have <10 products)");
+        if (genre) hints.push("• Try a broader genre or remove it");
+        if (hints.length === 0) {
+          hints.push("• Try again — public indexes are best-effort and rotate over time");
+        }
+        await ctx.reply(
+          [
+            `🟡 *0 verified stores* matched after scanning *${scanned.toLocaleString()}* candidates.`,
+            `Active filters: ${escapeMd(filterSummary)}`,
+            "",
+            "*Things to try:*",
+            ...hints.map(escapeMd),
+          ].join("\n"),
+          {
+            parse_mode: "MarkdownV2",
+            reply_markup: postRunKeyboard(target, genre?.key ?? null, sureship, country?.key ?? null),
+          },
+        );
+      }
       return;
     }
 
